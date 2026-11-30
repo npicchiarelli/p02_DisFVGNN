@@ -15,6 +15,7 @@ from data_preparation.mesh_cache import load_mesh_cached
 from data_preparation.mesh_dataset import SingleMeshDataset, MultiMeshDataset
 from data_preparation.normalization import FeatureNormalizer
 from data_preparation.static_graph import save_graph_config, node_features, eig_columns, EIG_K_MAX, CELL_VOLUME_TRANSFORMS
+from data_preparation.edge_features import edge_feature_columns, record_edge_vectors, EDGE_ATTR_NAMES
 from export_results.saving_of import saving_of
 from git_commit import save_git_commit
 from mesh2graph.utils import filter_of_time_directories
@@ -67,6 +68,18 @@ pos_features_env = os.environ.get("FVGNN_POS_FEATURES", "0")
 if pos_features_env not in ("0", "1"):
     raise ValueError(f"FVGNN_POS_FEATURES must be '0' or '1', got {pos_features_env!r}")
 use_pos_features = pos_features_env == "1"
+# Edge vectors, FVGNN_EDGE_VECTORS: 1 keeps d = x_j - x_i and the face-area
+# vector Sf (their Cartesian components), 0 drops them and keeps only the
+# scalars |d|, |Sf|, skewness and non-orthogonality (the _novec runs), which do
+# not change when the mesh is rotated. With no positions (_nopos) the model is
+# then rotation-invariant. See data_preparation/edge_features.py.
+edge_vectors_env = os.environ.get("FVGNN_EDGE_VECTORS", "1")
+if edge_vectors_env not in ("0", "1"):
+    raise ValueError(f"FVGNN_EDGE_VECTORS must be '0' or '1', got {edge_vectors_env!r}")
+use_edge_vectors = edge_vectors_env == "1"
+if not use_edge_vectors and use_pos_features:
+    print("Warning: FVGNN_EDGE_VECTORS=0 with FVGNN_POS_FEATURES=1: the node "
+          "positions still tell the model the orientation of the mesh.")
 # Boundary-node position, "cf" or "point_mean" (legacy); see add_boundary_points.
 boundary_pos = os.environ.get("FVGNN_BOUNDARY_POS", "cf")
 if boundary_pos not in ("cf", "point_mean"):
@@ -168,7 +181,8 @@ if train_seed is not None:
 # added) apart from the older, untagged FV runs without it; _cbrt after it for
 # V^(1/3) in place of log V (read back as a whole "_"-separated token), then
 # the dataset tag, likewise.
-# _nopos is read back as a whole "_"-separated token, so its place does not matter.
+# _nopos and _novec are read back as whole "_"-separated tokens, so their place
+# does not matter.
 # _mpl<n> for n_mp_layers > 1 (one-layer runs keep their untagged names), _skip
 # for the skip connections, which leave no weights to tell them apart.
 # _eig<k> for k Laplacian eigenmodes, _eigflip for their random sign flips; both
@@ -188,6 +202,7 @@ exp_name = (f"history{history}_msg_dim64"
             + ("" if cell_volume_transform == "log" else f"_{cell_volume_transform}")
             + (f"_{dataset_tag}" if dataset_tag else "")
             + ("" if use_pos_features else "_nopos")
+            + ("" if use_edge_vectors else "_novec")
             + ("" if use_fv_features else "_nofv"))
 
 # The split is over MESHES, not over time: each mesh contributes its full
@@ -310,6 +325,9 @@ with open(split_path, "w") as fh:
 print(f"  split saved to {split_path}")
 save_graph_config(checkpoint_dir, boundary_pos, excluded_patches, cell_volume=use_fv_features,
                   n_eig=n_eig, cell_volume_transform=cell_volume_transform, dataset=dataset)
+record_edge_vectors(checkpoint_dir, use_edge_vectors)
+edge_cols = edge_feature_columns(use_fv_features, use_edge_vectors)
+print(f"Edge features: {[EDGE_ATTR_NAMES[c] for c in edge_cols]}")
 
 
 # ── 2. Load every mesh's data ───────────────────────────────────────────────
@@ -322,8 +340,8 @@ for case_dir in case_dirs:
     g, T = load_mesh_cached(case_dir, excluded_patches, boundary_pos,
                             preproc_cache_dir, use_cache=use_cache,
                             cell_volume_transform=cell_volume_transform)
-    if not use_fv_features:
-        g.edge_attr = g.edge_attr[:, :4]  # geometry features only, drop the FV ones
+    # all 10, d and |d| only under _nofv, without d and Sf under _novec
+    g.edge_attr = g.edge_attr[:, edge_cols]
     # node type, + cell volume unless no-FV, + positions unless _nopos, + n_eig modes
     g.node_attr = node_features(g, use_fv_features, use_pos_features, n_eig)
     static_graphs.append(g)
@@ -399,7 +417,7 @@ if device.type != "cuda" and os.environ.get("FVGNN_REQUIRE_CUDA") == "1":
     raise RuntimeError("FVGNN_REQUIRE_CUDA=1 but CUDA is not available")
 # Feature dimensions are identical across meshes; take them from the first.
 in_node_feat  = history + static_graphs[0].node_attr.shape[1]  # T history + node type (+ volume, position, eigenmodes)
-in_edge_feat  = static_graphs[0].edge_attr.shape[1]            # 10
+in_edge_feat  = static_graphs[0].edge_attr.shape[1]            # 10; 4 under _nofv or _novec
 
 if train_seed is not None:
     # Right before the model: the init, and through the train loader's sampler
@@ -443,6 +461,11 @@ val_rollout_ds     = [make_ds(i) for i in val_mesh_idx]
 val_rollout_epochs = []
 val_rollout_mae    = []   # (n_logged, n_val_meshes, val_rollout_steps)
 best_rollout       = {"epoch": None, "mae": float("inf")}
+# Wall time [s] of each epoch: the training pass alone, and the whole epoch
+# (training, validation, rollout validation). The .item() calls synchronise
+# with the GPU, so both include the GPU work.
+epoch_train_times = []
+epoch_times       = []
 
 # The noise is drawn on the GPU, from the CUDA generator: the CPU one, which
 # draws the initial weights and every epoch's shuffle order, then makes the
@@ -453,6 +476,7 @@ noise_std = input_noise * delta_scale
 
 pbar = tqdm(range(epochs), desc="Training")
 for epoch in pbar:
+    t_epoch = time.perf_counter()
     model.train()
     total_loss = 0.0
     for batch in train_loader:
@@ -474,6 +498,7 @@ for epoch in pbar:
         total_loss += mse.item()
     train_loss = total_loss / len(train_loader)
     train_losses.append(train_loss)
+    epoch_train_times.append(time.perf_counter() - t_epoch)
     msg_stats = msg_reg.end_epoch(epoch)
 
     # Validation
@@ -513,6 +538,7 @@ for epoch in pbar:
         # to min_lr still trained above it
         at_floor = lrs[-1] <= min_lr * (1 + 1e-6)
         floor_bad = floor_bad + 1 if at_floor and not improved else 0
+    epoch_times.append(time.perf_counter() - t_epoch)
     pbar.set_postfix({"train_loss": f"{train_loss:.4e}", "val_loss": f"{val_loss:.4e}",
                       "val_roll_MAE": f"{val_rollout_mae[-1].mean():.3g}",
                       "PR": f"{msg_stats['pr']:.1f}"})
@@ -525,6 +551,8 @@ for epoch in pbar:
 np.save(os.path.join(checkpoint_dir, "train_losses.npy"), train_losses)
 np.save(os.path.join(checkpoint_dir, "val_losses.npy"), val_losses)
 np.save(os.path.join(checkpoint_dir, "lrs.npy"), lrs)
+np.save(checkpoint_dir / "epoch_train_times.npy", epoch_train_times)
+np.save(checkpoint_dir / "epoch_times.npy", epoch_times)
 with open(checkpoint_dir / "early_stop.json", "w") as fh:
     json.dump({"enabled": lr_scheduler, "min_lr": min_lr, "stop_patience": stop_patience,
                "max_epochs": epochs, "stop_epoch": stop_epoch}, fh, indent=2)

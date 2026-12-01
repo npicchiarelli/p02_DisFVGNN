@@ -31,6 +31,7 @@ from data_preparation.mesh_cache import load_mesh_cached
 from data_preparation.mesh_dataset import SingleMeshDataset
 from data_preparation.normalization import FeatureNormalizer
 from data_preparation.static_graph import load_graph_config, node_features, eig_columns, GRAPH_CONFIG
+from data_preparation.edge_features import edge_feature_columns, edge_vectors_of, EDGE_ATTR_NAMES
 from export_results.saving_of import saving_of
 from mesh2graph.utils import filter_of_time_directories
 from models.fvgnn import FVSurrogate, widths_from_state_dict
@@ -68,8 +69,21 @@ val_mesh_frac   = 0.2
 seed = 42
 
 # Toggle the (slow) OpenFOAM field export off if you only care about the
-# error metrics and the timing / speed-up numbers.
-save_of_fields = False
+# error metrics and the timing / speed-up numbers. FVGNN_SAVE_OF_FIELDS=1
+# turns it on (predictions<suffix>/ and errors<suffix>/ per test mesh).
+save_of_fields_env = os.environ.get("FVGNN_SAVE_OF_FIELDS", "0")
+if save_of_fields_env not in ("0", "1"):
+    raise ValueError(f"FVGNN_SAVE_OF_FIELDS must be '0' or '1', got {save_of_fields_env!r}")
+save_of_fields = save_of_fields_env == "1"
+
+# FVGNN_EVAL_DATASET: evaluate on a different parametric* directory of
+# ../raw_data than the one the checkpoint was trained on, e.g. the rotated test
+# meshes of raw_data/make_rotated_dataset.sh (parametric_rot45). It must hold
+# every mesh of the recorded split (the rotated datasets symlink train/val).
+# Unset → the training dataset (graph_config.json). The outputs of a different
+# dataset get a suffix, so they sit next to the unrotated ones:
+# predictions_rot45/, errors_rot45/, checkpoints/rollout_mae_<mesh>_rot45.npy.
+eval_dataset_env = os.environ.get("FVGNN_EVAL_DATASET")
 
 raw_data_dir = "../raw_data"
 parametric_dir = os.path.join(raw_data_dir, case_name)
@@ -81,8 +95,6 @@ if train_seed is not None:
 if run_index is not None and int(run_index) > 0:
     run_dir = run_dir.parent / f"{run_dir.name}_{int(run_index):02d}"
 
-pred_dir  = os.path.join(run_dir, "predictions")
-error_dir = os.path.join(run_dir, "errors")
 checkpoint_dir = run_dir / "checkpoints"
 
 # Checked before creating anything, so a mistyped experiment or seed does not
@@ -101,6 +113,14 @@ if ("cf" in exp_name.split("_")) != (boundary_pos == "cf"):
         f"exp_name {exp_name!r} and {checkpoint_dir / GRAPH_CONFIG} disagree "
         f"on the boundary nodes (boundary_pos = {boundary_pos!r})."
     )
+# d and Sf on the edges, or only the rotation-invariant scalars (_novec).
+edge_vectors = edge_vectors_of(graph_config)
+if ("novec" in exp_name.split("_")) == edge_vectors:
+    raise RuntimeError(
+        f"exp_name {exp_name!r} and {checkpoint_dir / GRAPH_CONFIG} disagree "
+        f"on the edge vectors (edge_vectors = {edge_vectors}).")
+edge_cols = edge_feature_columns(use_fv_features, edge_vectors)
+print(f"Edge features: {[EDGE_ATTR_NAMES[c] for c in edge_cols]}")
 # Older checkpoints were trained without the cell-volume node feature.
 cell_volume = graph_config["cell_volume"]
 if ("vol" in exp_name.split("_")) != cell_volume:
@@ -132,13 +152,28 @@ if dataset_tag and dataset_tag not in exp_name.split("_"):
     raise RuntimeError(
         f"exp_name {exp_name!r} and {checkpoint_dir / GRAPH_CONFIG} disagree "
         f"on the dataset (dataset = {dataset!r}).")
-parametric_dir = os.path.join(raw_data_dir, dataset)
+# The data evaluated on: the training dataset unless FVGNN_EVAL_DATASET.
+eval_dataset = eval_dataset_env or dataset
+if (not os.path.isdir(os.path.join(raw_data_dir, eval_dataset))
+        or not eval_dataset.startswith("parametric")):
+    raise ValueError(f"FVGNN_EVAL_DATASET must be a parametric* directory of "
+                     f"{raw_data_dir}, got {eval_dataset!r}")
+if eval_dataset == dataset:
+    out_suffix = ""
+elif eval_dataset.startswith(dataset + "_"):
+    out_suffix = eval_dataset[len(dataset):]           # parametric_rot45 → _rot45
+else:
+    out_suffix = "_" + eval_dataset
+pred_dir  = os.path.join(run_dir, f"predictions{out_suffix}")
+error_dir = os.path.join(run_dir, f"errors{out_suffix}")
+parametric_dir = os.path.join(raw_data_dir, eval_dataset)
 if graph_config.get("excluded_patches", excluded_patches) != excluded_patches:
     raise RuntimeError(
         f"Checkpoint was built with excluded_patches="
         f"{graph_config['excluded_patches']}, this script uses {excluded_patches}."
     )
-print(f"Dataset: {parametric_dir}")
+print(f"Dataset: {parametric_dir}"
+      + (f" (trained on {dataset}; outputs suffixed {out_suffix!r})" if out_suffix else ""))
 print(f"Boundary nodes: {boundary_pos}")
 if cell_volume:
     print(f"Cell volume feature: {cell_volume_transform}")
@@ -209,7 +244,9 @@ print(f"  test  meshes ({len(test_mesh_idx)}): {names_of(test_mesh_idx)}")
 
 # Shared with train_parametric.py (data_preparation/mesh_cache.py).
 use_cache = True
-preproc_cache_dir = processed_data_dir / f"{dataset}_preproc_cache"
+# Keyed by mesh name only, so the evaluated dataset's own cache: the rotated
+# model_003 must not load the cached unrotated graph.
+preproc_cache_dir = processed_data_dir / f"{eval_dataset}_preproc_cache"
 
 
 def load_mesh(case_dir):
@@ -217,8 +254,7 @@ def load_mesh(case_dir):
     g, T = load_mesh_cached(case_dir, excluded_patches, boundary_pos,
                             preproc_cache_dir, use_cache=use_cache,
                             cell_volume_transform=cell_volume_transform)
-    if not use_fv_features:
-        g.edge_attr = g.edge_attr[:, :4]
+    g.edge_attr = g.edge_attr[:, edge_cols]
     g.node_attr = node_features(g, cell_volume, use_pos_features, n_eig)
     return g, T
 
@@ -286,7 +322,7 @@ print(f"Using device: {device}")
 # Feature dims are identical across meshes; take them from any test mesh.
 any_graph = next(iter(test_graphs.values()))
 in_node_feat = history + any_graph.node_attr.shape[1]   # T history + node type, + cell volume under _vol, + 3 positions unless _nopos, + k modes under _eig<k>
-in_edge_feat = any_graph.edge_attr.shape[1]             # 10, or 4 under _nofv
+in_edge_feat = any_graph.edge_attr.shape[1]             # 10, or 4 under _nofv or _novec
 state = torch.load(model_path, map_location=device)
 model = FVSurrogate(
     in_node_feat=in_node_feat,
@@ -429,7 +465,7 @@ for mesh_i in test_mesh_idx:
     fwd_time = time_pure_forward(model, test_ds)
 
     rollout_mae = torch.mean(torch.abs(T_pred_rollout - T_true_rollout), dim=1)
-    np.save(os.path.join(checkpoint_dir, f"rollout_mae_{name}.npy"), rollout_mae.cpu().numpy())
+    np.save(os.path.join(checkpoint_dir, f"rollout_mae_{name}{out_suffix}.npy"), rollout_mae.cpu().numpy())
 
     # ── Error metrics (one-step) ────────────────────────────────────────────
     mae = torch.mean(torch.abs(T_pred - T_true)).item()

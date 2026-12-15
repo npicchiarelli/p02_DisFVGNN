@@ -127,11 +127,25 @@ msg_ramp    = 10         # epochs of linear ramp up to the full alpha
 if msg_penalty not in MessageRegularizer.KINDS:
     raise ValueError(f"FVGNN_MSG_PENALTY must be one of {MessageRegularizer.KINDS}, got {msg_penalty!r}")
 
+# Scale of the residual increment. By default (FVGNN_DT unset or empty)
+# delta_scale = rms(T^{n+1} - T^n) / T_std over the training meshes, so the
+# head is O(1). FVGNN_DT=<dt> fixes it to the time step dt [s] given there
+# instead (0.005 for parametric, 0.025 for parametric_old), so
+# T^{n+1} = T^n + dt * f(.) is an explicit Euler step and the head predicts
+# dT/dt in normalized-T units per second (the _dt<dt> runs). Residual only.
+dt_env = os.environ.get("FVGNN_DT", "")
+fixed_dt = float(dt_env) if dt_env else None
+if fixed_dt is not None and not fixed_dt > 0:
+    raise ValueError(f"FVGNN_DT must be > 0, got {dt_env!r}")
+if fixed_dt is not None and not residual:
+    raise ValueError("FVGNN_DT needs residual = True")
+
 # Input noise (Sanchez-Gonzalez et al. 2020): Gaussian noise on the T history
 # of every training sample, with the target left at the true T^{n+1}, so the
 # model learns to undo a perturbed input as a rollout feeds it one. In units of
-# the one-step increment: the std is input_noise * delta_scale in normalized T,
-# so FVGNN_NOISE=1 perturbs T^n by as much as a typical T^{n+1} - T^n.
+# the one-step increment: the std is input_noise * rms(dT) / T_std in
+# normalized T (the default delta_scale, even when FVGNN_DT fixes it), so
+# FVGNN_NOISE=1 perturbs T^n by as much as a typical T^{n+1} - T^n.
 # Validation and test see clean inputs.
 input_noise = float(os.environ.get("FVGNN_NOISE", "0"))
 if input_noise < 0:
@@ -186,7 +200,9 @@ if train_seed is not None:
 # _mpl<n> for n_mp_layers > 1 (one-layer runs keep their untagged names), _skip
 # for the skip connections, which leave no weights to tell them apart.
 # _eig<k> for k Laplacian eigenmodes, _eigflip for their random sign flips; both
-# read back as whole tokens.
+# read back as whole tokens. _dt<dt> for delta_scale fixed to FVGNN_DT;
+# test_parametric.py needs no tag for it, as the checkpoint carries
+# delta_scale as a buffer.
 exp_name = (f"history{history}_msg_dim64"
             + ("" if n_mp_layers == 1 else f"_mpl{n_mp_layers}")
             + ("_skip" if skip else "")
@@ -197,6 +213,7 @@ exp_name = (f"history{history}_msg_dim64"
             + ("" if input_noise == 0 else f"_noise{input_noise:g}")
             + ("" if n_eig == 0 else f"_eig{n_eig}")
             + ("_eigflip" if eig_flip else "")
+            + ("" if fixed_dt is None else f"_dt{fixed_dt:g}")
             + ("_cf" if boundary_pos == "cf" else "")
             + ("_vol" if use_fv_features else "")
             + ("" if cell_volume_transform == "log" else f"_{cell_volume_transform}")
@@ -375,8 +392,23 @@ for i in train_mesh_idx:
     dT = (T_sequences[i][1:] - T_sequences[i][:-1]).double()
     sq_sum += dT.pow(2).sum().item()
     n_incr += dT.numel()
-delta_scale = (sq_sum / n_incr) ** 0.5 / normalizer.T_std.item()
-print(f"delta_scale = rms(dT) / T_std = {delta_scale:.4e}")
+delta_scale_rms = (sq_sum / n_incr) ** 0.5 / normalizer.T_std.item()
+print(f"rms(dT) / T_std = {delta_scale_rms:.4e}")
+
+if fixed_dt is not None:
+    delta_scale = fixed_dt
+    print(f"delta_scale = FVGNN_DT = {delta_scale:g} s "
+          f"(rms(dT) / T_std / dt = {delta_scale_rms / fixed_dt:.4e}: the typical head output)")
+    # Only a warning: the value is the caller's choice. The spacing of the
+    # time directories is the step between T^n and T^{n+1} in the data.
+    steps = np.concatenate([np.diff([float(t) for t in filter_of_time_directories(d)])
+                            for d in case_dirs])
+    if not np.allclose(steps, fixed_dt, rtol=1e-6, atol=0):
+        print(f"Warning: FVGNN_DT={fixed_dt:g} but the time directories of "
+              f"{parametric_dir} are spaced by [{steps.min():.6g}, {steps.max():.6g}]")
+else:
+    delta_scale = delta_scale_rms
+    print(f"delta_scale = rms(dT) / T_std = {delta_scale:.4e}")
 
 # ── 4. Build datasets ───────────────────────────────────────────────────────
 # Each mesh uses its FULL time sequence (split_indices=None → all valid
@@ -472,7 +504,7 @@ epoch_times       = []
 # same draws as in a noise-free run, so seed n starts and shuffles exactly as
 # seed n of its noise-free control. (On the CPU fallback the two would share
 # a generator and that pairing would be lost.)
-noise_std = input_noise * delta_scale
+noise_std = input_noise * delta_scale_rms
 
 pbar = tqdm(range(epochs), desc="Training")
 for epoch in pbar:
@@ -563,6 +595,8 @@ np.save(checkpoint_dir / "val_rollout_epochs.npy", np.array(val_rollout_epochs))
 with open(checkpoint_dir / "val_rollout.json", "w") as fh:
     json.dump({"every": val_rollout_every, "steps": val_rollout_steps,
                "val_meshes": names_of(val_mesh_idx), "input_noise": input_noise,
+               "fixed_dt": fixed_dt, "delta_scale": delta_scale,
+               "delta_scale_rms": delta_scale_rms,
                "best_epoch": best_rollout["epoch"], "best_mae": best_rollout["mae"]},
               fh, indent=2)
 print(f"best val rollout MAE {best_rollout['mae']:.4g} K at epoch {best_rollout['epoch']}"

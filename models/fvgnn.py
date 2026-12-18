@@ -13,7 +13,52 @@ def widths_from_state_dict(state) -> dict:
         n_mp_layers=1 + max(int(k.split(".")[1]) for k in state if k.startswith("mp_layers.")),
         # the skip connections have no weights: their buffer marks the checkpoint
         skip="latent_skip" in state,
+        # Identity activations have no weights either: a buffer marks them
+        linear_update="linear_update" in state,
+        # likewise the antisymmetric messages: a buffer on each antisym layer
+        antisym=_antisym_from_state_dict(state),
     )
+
+
+ANTISYM_MODES = ("none", "last", "all")
+
+
+def _antisym_from_state_dict(state) -> str:
+    """"none", "last" or "all": which MP layers of a saved FVSurrogate had
+    antisymmetric messages, from their `mp_layers.<k>.antisym` buffers."""
+    n = 1 + max(int(k.split(".")[1]) for k in state if k.startswith("mp_layers."))
+    on = [f"mp_layers.{k}.antisym" in state for k in range(n)]
+    if all(on):
+        return "all"
+    if on[-1] and not any(on[:-1]):
+        return "last"
+    if not any(on):
+        return "none"
+    raise ValueError(f"antisymmetric messages on layers {on}: not a mode of {ANTISYM_MODES}")
+
+
+def reverse_edge_index(edge_index: torch.Tensor, num_nodes: int) -> torch.Tensor:
+    """(E,) index of the reverse edge j->i of every directed edge i->j.
+
+    Vectorised, so it runs on the GPU at every forward pass (message_probe's
+    paired_edge_index does the same with a Python dict). Raises if an edge has
+    no reverse, e.g. a graph built with boundary_edge_dir "source" or "sink",
+    or if an edge appears twice, which would make its reverse ambiguous.
+    """
+    src, dst = edge_index
+    key = src * num_nodes + dst          # int64: fine up to ~3e9 nodes
+    rkey = dst * num_nodes + src
+    order = torch.argsort(key)
+    sorted_key = key[order]
+    if sorted_key.numel() > 1 and bool((sorted_key[1:] == sorted_key[:-1]).any()):
+        raise ValueError("antisymmetric messages need each directed edge once, "
+                         "but edge_index has duplicates")
+    pos = torch.searchsorted(sorted_key, rkey).clamp(max=key.numel() - 1)
+    rev = order[pos]
+    if not bool((key[rev] == rkey).all()):
+        raise ValueError("antisymmetric messages need every edge i->j paired with "
+                         "j->i (boundary_edge_dir='both'), but some have no reverse")
+    return rev
 
 
 class FiniteVolumeGraphNet(MessagePassing):
@@ -21,6 +66,8 @@ class FiniteVolumeGraphNet(MessagePassing):
     Graph Network for FV mesh surrogate.
 
     Message:  m_ij = f_msg( x_i || x_j || e_ij )
+              or, with antisym=True,
+              m_ij = 1/2 ( f_msg(x_i || x_j || e_ij) - f_msg(x_j || x_i || e_ji) )
     Aggregate: M_i = sum_j m_ij
     Update:   x_i' = f_node( x_i || M_i )
 
@@ -32,9 +79,18 @@ class FiniteVolumeGraphNet(MessagePassing):
         hidden   : width of all hidden layers
         aggr     : aggregation scheme — 'add' mirrors FV flux summation
         activation: nonlinearity
+        linear_update: Identity activations in the node MLP, so the update is
+                   linear (affine) in x_i and M_i; the message MLP keeps
+                   `activation`
         msg_norm : LayerNorm on each message, before aggregation
         node_norm: LayerNorm on the updated node features (off when out_dim is
                    the decoded field)
+        antisym  : antisymmetric messages, m_ji = -m_ij, as an FV face flux:
+                   every message leaving a node arrives at its neighbour with
+                   the opposite sign, so the aggregated messages sum to zero
+                   over the graph. Upwinding is still possible, as e_ji is not
+                   e_ij (S_f and phi flip sign). forward then needs `rev`, the
+                   index of every edge's reverse (reverse_edge_index).
     """
 
     def __init__(
@@ -48,6 +104,8 @@ class FiniteVolumeGraphNet(MessagePassing):
         activation=nn.ReLU,
         msg_norm: bool = False,
         node_norm: bool = False,
+        antisym: bool = False,
+        linear_update: bool = False,
     ):
         super().__init__(aggr=aggr)
 
@@ -73,28 +131,46 @@ class FiniteVolumeGraphNet(MessagePassing):
         self.msg_norm = nn.LayerNorm(msg_dim) if msg_norm else nn.Identity()
 
         # node update MLP: takes current node features + aggregated messages
+        # Identity keeps the layer indices, so node_fnc's state_dict keys are
+        # the same either way
+        node_act = nn.Identity if linear_update else activation
         self.node_fnc = nn.Sequential(
             nn.Linear(n_f + msg_dim, hidden),
-            activation(),
+            node_act(),
             nn.Linear(hidden, hidden),
-            activation(),
+            node_act(),
             nn.Linear(hidden, hidden),
-            activation(),
+            node_act(),
             nn.Linear(hidden, out_dim),
         )
         self.node_norm = nn.LayerNorm(out_dim) if node_norm else nn.Identity()
 
-    def forward(self, x, edge_index, edge_attr):
+        # No weights: the buffer marks a checkpoint trained with antisymmetric
+        # messages (widths_from_state_dict), as latent_skip does for skip.
+        self.is_antisym = antisym
+        if antisym:
+            self.register_buffer("antisym", torch.tensor(True))
+
+    def forward(self, x, edge_index, edge_attr, rev=None):
         # x         : (N, n_f)
         # edge_index: (2, E)
         # edge_attr : (E, e_f)
-        return self.propagate(edge_index, x=x, edge_attr=edge_attr)
+        # rev       : (E,) reverse of every edge, needed with antisym
+        if self.is_antisym and rev is None:
+            raise ValueError("antisymmetric messages need rev = reverse_edge_index(edge_index, N)")
+        return self.propagate(edge_index, x=x, edge_attr=edge_attr, rev=rev)
 
-    def message(self, x_i, x_j, edge_attr):
+    def message(self, x_i, x_j, edge_attr, rev):
         # x_i, x_j  : (E, n_f)  — receiver and sender features
         # edge_attr  : (E, e_f)
         tmp = torch.cat([x_i, x_j, edge_attr], dim=1)   # (E, 2*n_f + e_f)
-        return self.msg_norm(self.msg_fnc(tmp))           # (E, msg_dim)
+        m = self.msg_norm(self.msg_fnc(tmp))              # (E, msg_dim)
+        if self.is_antisym:
+            # m[rev] on edge i->j is f_msg(x_j || x_i || e_ji), the raw message
+            # of its reverse. The LayerNorm comes before this: LN(-v) != -LN(v)
+            # once its bias is nonzero, so after it would break m_ji = -m_ij.
+            m = 0.5 * (m - m[rev])
+        return m
 
     def update(self, aggr_out, x=None):
         # aggr_out: (N, msg_dim) — aggregated messages at each node
@@ -120,9 +196,20 @@ class FVSurrogate(nn.Module):
     and every intermediate node MLP, as in MeshGraphNets. The last node MLP is
     left plain: it decodes T, and a LayerNorm over one feature is a constant.
 
+    With linear_update=True every node MLP has Identity activations, so each
+    update is affine in [x_i | M_i]; the messages stay nonlinear. With
+    antisym and residual this makes the last update T^n + affine(x_i, M_i):
+    sum_i M_i = 0, but T is exactly conserved only if the node features'
+    part sums to zero too. The LayerNorms of layer_norm=True stay nonlinear.
+
     With skip=True every intermediate MP layer adds its output to its input,
     x <- x + layer(x), as in MeshGraphNets. The last layer maps to out_dim and
     has none. Nothing changes with n_mp_layers=1.
+
+    antisym makes the messages antisymmetric, m_ji = -m_ij (see
+    FiniteVolumeGraphNet): "none", "last" (only the final layer, whose message
+    is aggregated into the node update that outputs T) or "all" layers. It
+    needs every edge paired with its reverse (boundary_edge_dir="both").
 
     mlp_hidden is the width of the message and node MLPs, hidden_dim by
     default. It exists for the checkpoints trained before hidden_dim reached
@@ -146,8 +233,13 @@ class FVSurrogate(nn.Module):
         delta_scale: float = 1.0,  # rms(T^{n+1} - T^n) / T_std (residual only)
         layer_norm: bool = False,
         skip: bool = False,        # x <- x + layer(x) on the intermediate MP layers
+        linear_update: bool = False,  # Identity activations in every node MLP
+        antisym: str = "none",     # antisymmetric messages on "none", "last" or "all" layers
     ):
         super().__init__()
+
+        if antisym not in ANTISYM_MODES:
+            raise ValueError(f"antisym must be one of {ANTISYM_MODES}, got {antisym!r}")
 
         if residual and out_dim != 1:
             raise ValueError("residual=True adds the output to T^n, so out_dim must be 1")
@@ -162,6 +254,9 @@ class FVSurrogate(nn.Module):
             # Loaders need not know the value — load_state_dict restores it.
             self.register_buffer("delta_scale", torch.tensor(float(delta_scale)))
         self.skip = skip
+        if linear_update:
+            # As latent_skip: no weights would tell a loader otherwise
+            self.register_buffer("linear_update", torch.tensor(True))
         if skip:
             # The skip connections have no weights, so nothing else in the
             # state_dict would tell a loader they were there: this buffer does,
@@ -187,6 +282,8 @@ class FVSurrogate(nn.Module):
                 aggr=aggr,
                 msg_norm=layer_norm,
                 node_norm=layer_norm,
+                antisym=antisym == "all",
+                linear_update=linear_update,
             )
             for _ in range(n_mp_layers - 1)
         ])
@@ -201,6 +298,8 @@ class FVSurrogate(nn.Module):
                 hidden=mlp_hidden,
                 aggr=aggr,
                 msg_norm=layer_norm,
+                antisym=antisym != "none",
+                linear_update=linear_update,
             )
         )
 
@@ -208,9 +307,14 @@ class FVSurrogate(nn.Module):
         x         = self.node_encoder_norm(self.node_encoder(data.x))          # (N, hidden_dim)
         edge_attr = self.edge_encoder_norm(self.edge_encoder(data.edge_attr))  # (E, hidden_dim)
 
+        # Reverse of every edge, once for all the layers that need it
+        rev = None
+        if any(layer.is_antisym for layer in self.mp_layers):
+            rev = reverse_edge_index(data.edge_index, x.shape[0])
+
         last = len(self.mp_layers) - 1
         for k, layer in enumerate(self.mp_layers):
-            out = layer(x, data.edge_index, edge_attr)  # (N, hidden_dim) → ... → (N, out_dim)
+            out = layer(x, data.edge_index, edge_attr, rev)  # (N, hidden_dim) → ... → (N, out_dim)
             x = x + out if self.skip and k < last else out
 
         out = x.squeeze(-1)                             # (N,) for scalar T

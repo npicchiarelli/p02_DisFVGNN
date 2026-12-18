@@ -19,7 +19,7 @@ from data_preparation.edge_features import edge_feature_columns, record_edge_vec
 from export_results.saving_of import saving_of
 from git_commit import save_git_commit
 from mesh2graph.utils import filter_of_time_directories
-from models.fvgnn import FVSurrogate
+from models.fvgnn import ANTISYM_MODES, FVSurrogate
 from models.msg_regularization import MessageRegularizer
 from soap import SOAP
 from models.autoregressive_training import rollout
@@ -98,6 +98,17 @@ if skip_env not in ("0", "1"):
 skip = skip_env == "1"
 if skip and n_mp_layers == 1:
     raise ValueError("FVGNN_SKIP=1 needs FVGNN_MP_LAYERS >= 2: one layer has no intermediate layer")
+# Antisymmetric messages, m_ji = -m_ij as an FV face flux (FVGNN_ANTISYM): "none"
+# (default), "last" (only the final MP layer) or "all" layers; see FVSurrogate.
+antisym = os.environ.get("FVGNN_ANTISYM", "none")
+if antisym not in ANTISYM_MODES:
+    raise ValueError(f"FVGNN_ANTISYM must be one of {ANTISYM_MODES}, got {antisym!r}")
+# Linear node update (FVGNN_LINEAR_UPDATE=1): Identity activations in every node
+# MLP, the messages stay nonlinear; see FVSurrogate.
+linear_update_env = os.environ.get("FVGNN_LINEAR_UPDATE", "0")
+if linear_update_env not in ("0", "1"):
+    raise ValueError(f"FVGNN_LINEAR_UPDATE must be '0' or '1', got {linear_update_env!r}")
+linear_update = linear_update_env == "1"
 # ReduceLROnPlateau. It starts stepping only once the message penalty is fully
 # ramped in (for every msg_penalty, so the controls share the schedule), and
 # watches val MSE * exp(alpha * pen / ref) — see MessageRegularizer.plateau_metric.
@@ -199,6 +210,9 @@ if train_seed is not None:
 # does not matter.
 # _mpl<n> for n_mp_layers > 1 (one-layer runs keep their untagged names), _skip
 # for the skip connections, which leave no weights to tell them apart.
+# _antisymlast / _antisymall for antisymmetric messages on the last / all layers
+# (test_parametric.py needs no tag: the checkpoint carries them as buffers).
+# _linupdate for the linear node update, likewise carried as a buffer.
 # _eig<k> for k Laplacian eigenmodes, _eigflip for their random sign flips; both
 # read back as whole tokens. _dt<dt> for delta_scale fixed to FVGNN_DT;
 # test_parametric.py needs no tag for it, as the checkpoint carries
@@ -206,6 +220,8 @@ if train_seed is not None:
 exp_name = (f"history{history}_msg_dim64"
             + ("" if n_mp_layers == 1 else f"_mpl{n_mp_layers}")
             + ("_skip" if skip else "")
+            + ("" if antisym == "none" else f"_antisym{antisym}")
+            + ("_linupdate" if linear_update else "")
             + ("_layernorm" if layer_norm else "")
             + ("_residual" if residual else "")
             + ("" if lr_scheduler else "_nosched")
@@ -468,6 +484,8 @@ model_kwargs = dict(
     delta_scale=delta_scale,
     layer_norm=layer_norm,
     skip=skip,
+    antisym=antisym,
+    linear_update=linear_update,
 )
 model = FVSurrogate(**model_kwargs).to(device)
 
